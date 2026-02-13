@@ -1,14 +1,13 @@
 from flask import Flask, render_template, request, redirect, url_for, session, flash, abort
-import json
 import os
 import secrets
-from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime
 
+from flask_sqlalchemy import SQLAlchemy
+from werkzeug.security import generate_password_hash, check_password_hash
+import csv
+import io
 
-# ======================================================
-# CONFIGURACIÓN DE LA APP
-# ======================================================
 
 app = Flask(__name__)
 app.secret_key = os.getenv('SECRET_KEY', secrets.token_hex(32))
@@ -18,11 +17,53 @@ app.config.update(
     SESSION_COOKIE_SECURE=os.getenv('SESSION_COOKIE_SECURE', 'false').lower() == 'true'
 )
 
-QUESTIONS_FILE = 'data/questions.json'
-USERS_FILE = 'data/users.json'
-STATS_FILE = 'data/stats.json'
+database_url = os.getenv('DATABASE_URL')
+if not database_url:
+    raise RuntimeError('DATABASE_URL no está configurada.')
+
+app.config['SQLALCHEMY_DATABASE_URI'] = database_url.replace('postgres://', 'postgresql://', 1)
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+
+db = SQLAlchemy(app)
 
 QUESTIONS_PER_PAGE = 3
+
+
+class User(db.Model):
+    username = db.Column(db.String(120), primary_key=True)
+    email = db.Column(db.String(255), unique=True, nullable=False)
+    password = db.Column(db.Text, nullable=False)
+    active = db.Column(db.Boolean, default=False, nullable=False)
+    role = db.Column(db.String(20), default='user', nullable=False)
+    progress = db.Column(db.JSON, nullable=False, default=dict)
+    avatar_url = db.Column(db.Text, nullable=True)
+
+
+class Question(db.Model):
+    id = db.Column(db.String(32), primary_key=True)
+    category = db.Column(db.String(255), nullable=False)
+    question = db.Column(db.Text, nullable=False)
+    option1 = db.Column(db.Text, nullable=False)
+    option2 = db.Column(db.Text, nullable=False)
+    option3 = db.Column(db.Text, nullable=False)
+    answer = db.Column(db.Text, nullable=False)
+
+
+class Stat(db.Model):
+    question_id = db.Column(db.String(32), primary_key=True)
+    correct = db.Column(db.Integer, default=0, nullable=False)
+    wrong = db.Column(db.Integer, default=0, nullable=False)
+
+
+class Ticket(db.Model):
+    id = db.Column(db.String(32), primary_key=True)
+    email = db.Column(db.String(255), nullable=False)
+    plan = db.Column(db.String(50), nullable=False)
+    amount = db.Column(db.Integer, nullable=False)
+    payment_method = db.Column(db.String(100), nullable=False)
+    status = db.Column(db.String(30), nullable=False, default='pending')
+    created_at = db.Column(db.String(30), nullable=False)
+    paid_at = db.Column(db.String(30), nullable=True)
 
 
 def is_admin_session():
@@ -46,65 +87,136 @@ def validate_csrf_or_abort():
     if not session_token or not form_token or not secrets.compare_digest(session_token, form_token):
         abort(400, description='CSRF token inválido.')
 
-# ======================================================
-# ---------------------- UTILIDADES --------------------
-# ======================================================
+
+def serialize_question(q):
+    return {
+        'id': q.id,
+        'category': q.category,
+        'question': q.question,
+        'options': [q.option1, q.option2, q.option3],
+        'answer': q.answer,
+    }
+
+
+def serialize_user(u):
+    return {
+        'username': u.username,
+        'email': u.email,
+        'password': u.password,
+        'active': u.active,
+        'role': u.role,
+        'progress': u.progress or {'completed_questions': [], 'by_category': {}},
+        'avatar_url': u.avatar_url,
+    }
+
+
+def serialize_ticket(t):
+    return {
+        'id': t.id,
+        'email': t.email,
+        'plan': t.plan,
+        'amount': t.amount,
+        'payment_method': t.payment_method,
+        'status': t.status,
+        'created_at': t.created_at,
+        'paid_at': t.paid_at,
+    }
+
 
 def load_questions():
-    if not os.path.exists(QUESTIONS_FILE):
-        return []
-    with open(QUESTIONS_FILE, 'r', encoding='utf-8') as f:
-        return json.load(f)
+    return [serialize_question(q) for q in Question.query.order_by(Question.category, Question.id).all()]
+
 
 def save_questions(questions):
-    with open(QUESTIONS_FILE, 'w', encoding='utf-8') as f:
-        json.dump(questions, f, indent=4, ensure_ascii=False)
+    incoming_ids = {q['id'] for q in questions}
+    for existing in Question.query.all():
+        if existing.id not in incoming_ids:
+            db.session.delete(existing)
+
+    for q in questions:
+        row = Question.query.get(q['id'])
+        if not row:
+            row = Question(id=q['id'])
+            db.session.add(row)
+
+        row.category = q['category']
+        row.question = q['question']
+        row.option1 = q['options'][0]
+        row.option2 = q['options'][1]
+        row.option3 = q['options'][2]
+        row.answer = q['answer']
+
+    db.session.commit()
+
 
 def load_users():
-    if not os.path.exists(USERS_FILE):
-        return []
-    with open(USERS_FILE, 'r', encoding='utf-8') as f:
-        return json.load(f)
+    return [serialize_user(u) for u in User.query.order_by(User.username).all()]
+
 
 def save_users(users):
-    with open(USERS_FILE, 'w', encoding='utf-8') as f:
-        json.dump(users, f, indent=4, ensure_ascii=False)
+    incoming_usernames = {u['username'] for u in users}
+    for existing in User.query.all():
+        if existing.username not in incoming_usernames:
+            db.session.delete(existing)
+
+    for user in users:
+        row = User.query.get(user['username'])
+        if not row:
+            row = User(username=user['username'])
+            db.session.add(row)
+
+        row.email = user['email']
+        row.password = user['password']
+        row.active = user.get('active', False)
+        row.role = user.get('role', 'user')
+        row.progress = user.get('progress', {'completed_questions': [], 'by_category': {}})
+        row.avatar_url = user.get('avatar_url')
+
+    db.session.commit()
 
 
 def load_categories():
     questions = load_questions()
     return sorted(set(q.get('category', '') for q in questions if q.get('category')))
 
-# ======================================================
-# ---------- ESTADÍSTICAS GLOBALES NUEVAS -------------
-# ======================================================
 
 def load_stats():
-    if not os.path.exists(STATS_FILE):
-        return {}
-    with open(STATS_FILE, 'r', encoding='utf-8') as f:
-        return json.load(f)
+    stats = {}
+    for s in Stat.query.all():
+        stats[s.question_id] = {'correct': s.correct, 'wrong': s.wrong}
+    return stats
+
 
 def save_stats(stats):
-    with open(STATS_FILE, 'w', encoding='utf-8') as f:
-        json.dump(stats, f, indent=4, ensure_ascii=False)
+    incoming_ids = set(stats.keys())
+    for existing in Stat.query.all():
+        if existing.question_id not in incoming_ids:
+            db.session.delete(existing)
+
+    for question_id, values in stats.items():
+        row = Stat.query.get(question_id)
+        if not row:
+            row = Stat(question_id=question_id)
+            db.session.add(row)
+        row.correct = values.get('correct', 0)
+        row.wrong = values.get('wrong', 0)
+
+    db.session.commit()
+
 
 def register_answer(question_id, is_correct):
-    stats = load_stats()
-
-    if question_id not in stats:
-        stats[question_id] = {"correct": 0, "wrong": 0}
+    stat = Stat.query.get(question_id)
+    if not stat:
+        stat = Stat(question_id=question_id, correct=0, wrong=0)
+        db.session.add(stat)
 
     if is_correct:
-        stats[question_id]["correct"] += 1
+        stat.correct += 1
     else:
-        stats[question_id]["wrong"] += 1
+        stat.wrong += 1
 
-    save_stats(stats)
+    db.session.commit()
 
-# ======================================================
-# --------- PROGRESO DEL ALUMNO (ROBUSTO) --------------
-# ======================================================
 
 def normalize_user_progress(user):
     if 'progress' not in user or not isinstance(user['progress'], dict):
@@ -120,6 +232,7 @@ def normalize_user_progress(user):
     ):
         user['progress']['by_category'] = {}
 
+
 def mark_question_completed(user, question_id, category=None):
     normalize_user_progress(user)
 
@@ -130,6 +243,7 @@ def mark_question_completed(user, question_id, category=None):
         user['progress']['by_category'].setdefault(category, [])
         if question_id not in user['progress']['by_category'][category]:
             user['progress']['by_category'][category].append(question_id)
+
 
 def calculate_progress_data(user, category=None):
     normalize_user_progress(user)
@@ -147,9 +261,6 @@ def calculate_progress_data(user, category=None):
     percentage = int((completed / total) * 100) if total > 0 else 0
     return completed, total, percentage
 
-# ======================================================
-# ---------------------- HOME --------------------------
-# ======================================================
 
 @app.route('/')
 def index():
@@ -191,25 +302,21 @@ def home():
     if not avatar_url:
         avatar_url = None
 
-    # ======================================================
-    # NUEVO: ESTADÍSTICAS GLOBALES PARA HOME
-    # ======================================================
-
     stats = load_stats()
     global_stats = []
 
     for q in questions:
-        qid = q["id"]
-        correct = stats.get(qid, {}).get("correct", 0)
-        wrong = stats.get(qid, {}).get("wrong", 0)
+        qid = q['id']
+        correct = stats.get(qid, {}).get('correct', 0)
+        wrong = stats.get(qid, {}).get('wrong', 0)
         total = correct + wrong
         error_percent = int((wrong / total) * 100) if total > 0 else 0
 
         global_stats.append({
-            "question": q["question"],
-            "correct": correct,
-            "wrong": wrong,
-            "error_percent": error_percent
+            'question': q['question'],
+            'correct': correct,
+            'wrong': wrong,
+            'error_percent': error_percent
         })
 
     return render_template(
@@ -223,9 +330,6 @@ def home():
         global_stats=global_stats
     )
 
-# ======================================================
-# ---------------- DASHBOARD ADMIN ---------------------
-# ======================================================
 
 @app.route('/dashboard')
 def dashboard():
@@ -235,9 +339,6 @@ def dashboard():
     questions = load_questions()
     return render_template('dashboard.html', questions=questions)
 
-# ======================================================
-# ---------------- CRUD PREGUNTAS ----------------------
-# ======================================================
 
 @app.route('/add', methods=['GET', 'POST'])
 def add_question():
@@ -265,6 +366,7 @@ def add_question():
 
     return render_template('add_question.html')
 
+
 @app.route('/delete/<question_id>', methods=['POST'])
 def delete_question(question_id):
     if 'username' not in session or not is_admin_session():
@@ -279,13 +381,6 @@ def delete_question(question_id):
     return redirect(url_for('dashboard'))
 
 
-# ======================================================
-# -------------- 📦 IMPORTACIÓN MASIVA -----------------
-# ======================================================
-
-from werkzeug.utils import secure_filename
-import pandas as pd
-
 @app.route('/import_questions', methods=['POST'])
 def import_questions():
     if 'username' not in session or not is_admin_session():
@@ -296,64 +391,52 @@ def import_questions():
         flash('❌ No se seleccionó archivo.', 'danger')
         return redirect(url_for('dashboard'))
 
-    filename = secure_filename(file.filename)
-
-    # Determinar tipo
-    ext = filename.split(".")[-1].lower()
-
-    try:
-        if ext == "csv":
-            df = pd.read_csv(file)
-        elif ext in ["xlsx", "xls"]:
-            df = pd.read_excel(file)
-        else:
-            flash('❌ Tipo de archivo no soportado (usa CSV o Excel).', 'danger')
-            return redirect(url_for('dashboard'))
-    except Exception as e:
-        flash(f'❌ Error al leer archivo: {e}', 'danger')
+    filename = (file.filename or '').strip().lower()
+    if not filename.endswith('.csv'):
+        flash('❌ Tipo de archivo no soportado (usa solo CSV).', 'danger')
         return redirect(url_for('dashboard'))
 
-    required_cols = ["category", "question", "option1", "option2", "option3", "answer"]
-    for col in required_cols:
-        if col not in df.columns:
-            flash(f'❌ Falta columna obligatoria: {col}', 'danger')
+    try:
+        stream = io.TextIOWrapper(file.stream, encoding='utf-8', newline='')
+        reader = csv.DictReader(stream)
+        required_cols = ['category', 'question', 'option1', 'option2', 'option3', 'answer']
+
+        if not reader.fieldnames:
+            flash('❌ El CSV está vacío o no tiene encabezados.', 'danger')
             return redirect(url_for('dashboard'))
+
+        missing_cols = [col for col in required_cols if col not in reader.fieldnames]
+        if missing_cols:
+            flash(f"❌ Faltan columnas obligatorias: {', '.join(missing_cols)}", 'danger')
+            return redirect(url_for('dashboard'))
+
+        rows = list(reader)
+    except Exception as e:
+        flash(f'❌ Error al leer archivo CSV: {e}', 'danger')
+        return redirect(url_for('dashboard'))
 
     questions = load_questions()
 
-    # Crear categorías nuevas automáticamente
-    existing_categories = {q["category"] for q in questions}
-
     new_questions = []
-
-    for _, row in df.iterrows():
-        new_q = {
-            "id": os.urandom(4).hex(),
-            "category": str(row["category"]).strip(),
-            "question": str(row["question"]).strip(),
-            "options": [
-                str(row["option1"]).strip(),
-                str(row["option2"]).strip(),
-                str(row["option3"]).strip(),
+    for row in rows:
+        new_questions.append({
+            'id': os.urandom(4).hex(),
+            'category': str(row.get('category', '')).strip(),
+            'question': str(row.get('question', '')).strip(),
+            'options': [
+                str(row.get('option1', '')).strip(),
+                str(row.get('option2', '')).strip(),
+                str(row.get('option3', '')).strip(),
             ],
-            "answer": str(row["answer"]).strip()
-        }
-        new_questions.append(new_q)
+            'answer': str(row.get('answer', '')).strip(),
+        })
 
-        # Registrar categoría si es nueva
-        existing_categories.add(new_q["category"])
-
-    # Guardar todas las preguntas nuevas
     questions.extend(new_questions)
     save_questions(questions)
 
     flash(f'✅ {len(new_questions)} preguntas importadas correctamente.', 'success')
     return redirect(url_for('dashboard'))
 
-
-# ======================================================
-# ---------------------- LOGIN -------------------------
-# ======================================================
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
@@ -364,35 +447,24 @@ def login():
         password = request.form['password']
 
         users = load_users()
-
-        # Buscar usuario
         user = next((u for u in users if u['username'] == username), None)
 
-        # ❌ credenciales incorrectas
         if not user or not check_password_hash(user['password'], password):
             message = 'Credenciales incorrectas.'
-
-        # ❌ usuario existe pero no está activo
         elif not user.get('active'):
             message = 'Tu cuenta aún no ha sido activada por el administrador.'
-
-        # ✅ login correcto
         else:
             session.clear()
-
-            # ===== SESIÓN COMPLETA =====
             session['username'] = user['username']
-            session['email'] = user['email']     # 🔥 NUEVO (clave para pagos/landing)
-            session['role'] = user.get('role')   # opcional pero útil para admin
+            session['email'] = user['email']
+            session['role'] = user.get('role')
 
-            # Redirección
             if user.get('role') == 'admin':
                 return redirect(url_for('dashboard'))
-            else:
-                return redirect(url_for('home'))
+            return redirect(url_for('home'))
 
     return render_template('login.html', message=message)
-###
+
 
 @app.route('/logout')
 def logout():
@@ -400,17 +472,11 @@ def logout():
     flash('Has cerrado sesión correctamente.', 'info')
     return redirect(url_for('login'))
 
-# ======================================================
-# ---------------------- QUIZ GLOBAL -------------------
-# ======================================================
 
 @app.route('/quiz', methods=['GET', 'POST'])
 def quiz():
     return redirect(url_for('home'))
 
-# ======================================================
-# ------------------ QUIZ POR CATEGORÍA ----------------
-# ======================================================
 
 @app.route('/quiz/<category>', methods=['GET', 'POST'])
 def quiz_by_category(category):
@@ -438,16 +504,11 @@ def quiz_by_category(category):
             key = f'question_{start_idx + i}'
             selected = request.form.get(key)
 
-            # ================================================
-            # NUEVO: REGISTRAR ESTADÍSTICAS GLOBALES
-            # ================================================
-            register_answer(q["id"], selected == q["answer"])
+            register_answer(q['id'], selected == q['answer'])
 
-            # Puntaje del usuario
             if selected == q['answer']:
                 session['score'] += 1
 
-            # Progreso personal
             mark_question_completed(user, q['id'], category)
 
         save_users(users)
@@ -481,7 +542,6 @@ def quiz_by_category(category):
     )
 
 
-#########################################
 @app.route('/register', methods=['GET', 'POST'])
 def register():
     if request.method == 'POST':
@@ -491,7 +551,6 @@ def register():
 
         users = load_users()
 
-        # ---------------- VALIDACIONES ----------------
         if any(u['username'] == username for u in users):
             flash('❌ El nombre de usuario ya existe.', 'danger')
             return redirect(url_for('register'))
@@ -500,7 +559,6 @@ def register():
             flash('❌ El correo ya está registrado.', 'danger')
             return redirect(url_for('register'))
 
-        # ---------------- CREAR USUARIO ----------------
         new_user = {
             'username': username,
             'email': email,
@@ -517,19 +575,15 @@ def register():
         users.append(new_user)
         save_users(users)
 
-        # =================================================
-        # 🔥 NUEVO: CREAR TICKET AUTOMÁTICO AL REGISTRAR
-        # =================================================
         tickets = load_tickets()
-
         ticket = {
-            "id": os.urandom(4).hex(),
-            "email": email,
-            "plan": "pro",
-            "amount": 499,
-            "payment_method": "mercado_pago_manual",
-            "status": "pending",
-            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            'id': os.urandom(4).hex(),
+            'email': email,
+            'plan': 'pro',
+            'amount': 499,
+            'payment_method': 'mercado_pago_manual',
+            'status': 'pending',
+            'created_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         }
 
         tickets.append(ticket)
@@ -542,14 +596,6 @@ def register():
     return render_template('register.html')
 
 
-
-        
-
-
-# ======================================================
-# ---------------------- ADMIN USERS -------------------
-# ======================================================
-
 @app.route('/admin_users')
 def admin_users():
     if 'username' not in session or not is_admin_session():
@@ -557,6 +603,7 @@ def admin_users():
 
     users = load_users()
     return render_template('admin_users.html', users=users)
+
 
 @app.route('/toggle_user/<username>', methods=['POST'])
 def toggle_user(username):
@@ -574,9 +621,6 @@ def toggle_user(username):
     save_users(users)
     return redirect(url_for('admin_users'))
 
-# ======================================================
-# -------------- 🔥 NUEVO: RESET POR CATEGORÍA ---------
-# ======================================================
 
 @app.route('/reset/<category>', methods=['POST'])
 def reset_category(category):
@@ -591,7 +635,6 @@ def reset_category(category):
     ids_categoria = [q['id'] for q in questions if q['category'] == category]
 
     user['progress']['by_category'][category] = []
-
     user['progress']['completed_questions'] = [
         qid for qid in user['progress']['completed_questions']
         if qid not in ids_categoria
@@ -600,54 +643,48 @@ def reset_category(category):
     save_users(users)
 
     return redirect(url_for('home'))
-##############################################
 
 
-##############################################
-##############################################
-# LANDING PAGE (pública)
-##############################################
-@app.route("/landing")
+@app.route('/landing')
 def landing():
     categories = load_categories()
 
-    # En caso extremo, si load_categories falla, ponemos dummy realistas
     if not categories:
         categories = [
-            "Inglés a2",
-            "Pensamiento científico",
-            "Pensamiento matemático",
-            "Redacción indirecta"
+            'Inglés a2',
+            'Pensamiento científico',
+            'Pensamiento matemático',
+            'Redacción indirecta'
         ]
 
-    return render_template("landing.html", categories=categories)
-
-
-   
-# ======================================================
-# ------------------ TICKETS DE COMPRA ----------------
-# ======================================================
-
-TICKETS_FILE = 'data/tickets.json'
+    return render_template('landing.html', categories=categories)
 
 
 def load_tickets():
-    if not os.path.exists(TICKETS_FILE):
-        return []
-    with open(TICKETS_FILE, 'r', encoding='utf-8') as f:
-        return json.load(f)
+    return [serialize_ticket(t) for t in Ticket.query.order_by(Ticket.created_at.desc()).all()]
 
 
 def save_tickets(tickets):
-    with open(TICKETS_FILE, 'w', encoding='utf-8') as f:
-        json.dump(tickets, f, indent=4, ensure_ascii=False)
+    incoming_ids = {t['id'] for t in tickets}
+    for existing in Ticket.query.all():
+        if existing.id not in incoming_ids:
+            db.session.delete(existing)
 
+    for t in tickets:
+        row = Ticket.query.get(t['id'])
+        if not row:
+            row = Ticket(id=t['id'])
+            db.session.add(row)
 
-# ======================================================
-# CREAR TICKET (MANUAL) → REDIRIGE A POST-PAGO
-# ======================================================
+        row.email = t['email']
+        row.plan = t.get('plan', 'pro')
+        row.amount = int(t.get('amount', 0))
+        row.payment_method = t.get('payment_method', 'mercado_pago_manual')
+        row.status = t.get('status', 'pending')
+        row.created_at = t.get('created_at', datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        row.paid_at = t.get('paid_at')
 
-from datetime import datetime
+    db.session.commit()
 
 
 @app.route('/create_ticket', methods=['POST'])
@@ -659,46 +696,37 @@ def create_ticket():
         return redirect(url_for('landing'))
 
     ticket = {
-        "id": os.urandom(4).hex(),
-        "email": email.lower(),
-        "plan": "pro",
-        "amount": 499,
-        "payment_method": "mercado_pago_manual",
-        "status": "pending",
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        'id': os.urandom(4).hex(),
+        'email': email.lower(),
+        'plan': 'pro',
+        'amount': 499,
+        'payment_method': 'mercado_pago_manual',
+        'status': 'pending',
+        'created_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     }
 
     tickets = load_tickets()
     tickets.append(ticket)
     save_tickets(tickets)
 
-    # 👉 ahora muestra instrucciones de pago
     return redirect(url_for('post_pago'))
 
 
-# ======================================================
-# PANTALLA INSTRUCCIONES DE PAGO
-# ======================================================
-
-@app.route("/post-pago")
+@app.route('/post-pago')
 def post_pago():
-    return render_template("post_pago.html")
+    return render_template('post_pago.html')
 
 
-# ======================================================
-# RUTAS PAGOS (ADMIN)
-# ======================================================
-
-@app.route("/admin/payments")
+@app.route('/admin/payments')
 def admin_payments():
     if 'username' not in session or not is_admin_session():
         return redirect(url_for('login'))
 
     tickets = load_tickets()
-    return render_template("admin_payments.html", tickets=tickets)
+    return render_template('admin_payments.html', tickets=tickets)
 
 
-@app.route("/admin/mark-paid/<ticket_id>", methods=['POST'])
+@app.route('/admin/mark-paid/<ticket_id>', methods=['POST'])
 def admin_mark_paid(ticket_id):
     if 'username' not in session or not is_admin_session():
         return redirect(url_for('login'))
@@ -709,30 +737,28 @@ def admin_mark_paid(ticket_id):
     users = load_users()
 
     ticket_found = None
-
-    # 1️⃣ Marcar ticket como pagado + fecha/hora
     for t in tickets:
-        if t["id"] == ticket_id:
-            t["status"] = "paid"
-            t["paid_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if t['id'] == ticket_id:
+            t['status'] = 'paid'
+            t['paid_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             ticket_found = t
             break
 
-    # 2️⃣ Auto-activar usuario por email (MVP)
     if ticket_found:
         for u in users:
-            if u["email"].lower() == ticket_found["email"].lower():
-                u["active"] = True
+            if u['email'].lower() == ticket_found['email'].lower():
+                u['active'] = True
                 break
 
     save_tickets(tickets)
     save_users(users)
 
-    return redirect(url_for("admin_payments"))
+    return redirect(url_for('admin_payments'))
 
-# ======================================================
-# ---------------------- EJECUCIÓN ----------------------
-# ======================================================
+
+with app.app_context():
+    db.create_all()
+
 
 if __name__ == '__main__':
     app.run(debug=os.getenv('FLASK_DEBUG', 'false').lower() == 'true')

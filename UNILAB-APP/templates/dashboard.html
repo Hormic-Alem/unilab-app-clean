@@ -116,7 +116,7 @@
 
     <div class="panel-card">
 
-        <h4 class="mt-2 mb-3">📦 Importar preguntas (CSV o Excel)</h4>
+        <h4 class="mt-2 mb-3">📦 Importar preguntas (CSV)</h4>
 
         <form action="{{ url_for('import_questions') }}"
               method="POST"
@@ -125,7 +125,7 @@
 
             <label class="form-label fw-semibold">Seleccionar archivo</label>
 
-            <input type="file" name="file" accept=".csv, .xlsx, .xls"
+            <input type="file" name="file" accept=".csv"
                    class="form-control mb-3" required>
 
             <button class="btn neon-btn">📥 Importar archivo</button>

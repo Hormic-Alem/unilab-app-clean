@@ -25,11 +25,8 @@ Al crear el servicio **Web Service**:
 En `Environment Variables`, agrega mínimo:
 
 - `SECRET_KEY` = una clave larga aleatoria (ejemplo 64+ caracteres)
+- `DATABASE_URL` = la Internal Database URL de tu PostgreSQL en Render
 - `SESSION_COOKIE_SECURE` = `true` (en producción HTTPS)
-
-Opcionales (si luego agregas DB):
-
-- `DATABASE_URL`
 
 ## 4) Conectar GitHub con Render
 
